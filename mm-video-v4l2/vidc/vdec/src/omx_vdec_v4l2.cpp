@@ -48,6 +48,7 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <unistd.h>
 #include <errno.h>
 #include "omx_vdec.h"
+#include "vidc_dma_heap.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -103,7 +104,7 @@ char output_extradata_filename [] = "/data/vendor/media/extradata";
 #define VC1_SEQ_LAYER_SIZE          36
 #define POLL_TIMEOUT 0x7fffffff
 
-#define MEM_DEVICE "/dev/ion"
+#define MEM_DEVICE VIDC_DMA_HEAP_SYSTEM_DEV
 
 #ifdef _ANDROID_
 extern "C" {
@@ -123,24 +124,22 @@ extern "C" {
                            | OMX_DISPLAY_INFO_EXTRADATA | OMX_HDR_COLOR_INFO_EXTRADATA)
 #define DEFAULT_CONCEAL_COLOR "32784" //0x8010, black by default
 
-#ifndef ION_FLAG_CP_BITSTREAM
-#define ION_FLAG_CP_BITSTREAM 0
+#ifndef VIDC_DMA_FLAG_CP_BITSTREAM
+#define VIDC_DMA_FLAG_CP_BITSTREAM 0
 #endif
 
-#ifndef ION_FLAG_CP_PIXEL
-#define ION_FLAG_CP_PIXEL 0
+#ifndef VIDC_DMA_FLAG_CP_PIXEL
+#define VIDC_DMA_FLAG_CP_PIXEL 0
 #endif
 
 #ifdef SLAVE_SIDE_CP
-#define MEM_HEAP_ID ION_CP_MM_HEAP_ID
 #define SECURE_ALIGN SZ_1M
-#define SECURE_FLAGS_INPUT_BUFFER ION_FLAG_SECURE
-#define SECURE_FLAGS_OUTPUT_BUFFER ION_FLAG_SECURE
+#define SECURE_FLAGS_INPUT_BUFFER VIDC_DMA_FLAG_SECURE
+#define SECURE_FLAGS_OUTPUT_BUFFER VIDC_DMA_FLAG_SECURE
 #else //MASTER_SIDE_CP
-#define MEM_HEAP_ID ION_SECURE_HEAP_ID
 #define SECURE_ALIGN SZ_4K
-#define SECURE_FLAGS_INPUT_BUFFER (ION_FLAG_SECURE | ION_FLAG_CP_BITSTREAM)
-#define SECURE_FLAGS_OUTPUT_BUFFER (ION_FLAG_SECURE | ION_FLAG_CP_PIXEL)
+#define SECURE_FLAGS_INPUT_BUFFER (VIDC_DMA_FLAG_SECURE | VIDC_DMA_FLAG_CP_BITSTREAM)
+#define SECURE_FLAGS_OUTPUT_BUFFER (VIDC_DMA_FLAG_SECURE | VIDC_DMA_FLAG_CP_PIXEL)
 #endif
 
 #define LUMINANCE_DIV_FACTOR 10000.0
@@ -627,8 +626,8 @@ omx_vdec::omx_vdec(): m_error_propogated(false),
 {
     m_poll_efd = -1;
     drv_ctx.video_driver_fd = -1;
-    drv_ctx.extradata_info.ion.data_fd = -1;
-    drv_ctx.extradata_info.ion.dev_fd = -1;
+    drv_ctx.extradata_info.dma.data_fd = -1;
+    drv_ctx.extradata_info.dma.dev_fd = -1;
     /* Assumption is that , to begin with , we have all the frames with decoder */
     DEBUG_PRINT_HIGH("In %u bit OMX vdec Constructor", (unsigned int)sizeof(long) * 8);
     memset(&m_debug,0,sizeof(m_debug));
@@ -722,7 +721,19 @@ omx_vdec::omx_vdec(): m_error_propogated(false),
 #ifdef _UBWC_
     property_value[0] = '\0';
     property_get("debug.gralloc.gfx_ubwc_disable", property_value, "0");
-    m_disable_ubwc_mode = atoi(property_value);
+    m_disable_ubwc_mode = atoi(property_value) != 0;
+    if (!m_disable_ubwc_mode) {
+        property_value[0] = '\0';
+        property_get("vendor.video.disable.ubwc", property_value, "0");
+        m_disable_ubwc_mode = (atoi(property_value) != 0) ||
+            !strncmp(property_value, "true", PROPERTY_VALUE_MAX);
+    }
+    if (!m_disable_ubwc_mode) {
+        property_value[0] = '\0';
+        property_get("vendor.gralloc.disable_ubwc", property_value, "0");
+        m_disable_ubwc_mode = (atoi(property_value) != 0) ||
+            !strncmp(property_value, "true", PROPERTY_VALUE_MAX);
+    }
     DEBUG_PRINT_HIGH("UBWC mode is %s", m_disable_ubwc_mode ? "disabled" : "enabled");
 #else
     m_disable_ubwc_mode = true;
@@ -739,7 +750,6 @@ omx_vdec::omx_vdec(): m_error_propogated(false),
     memset(&m_internal_color_space, 0, sizeof(DescribeColorAspectsParams));
     memset(&m_client_hdr_info, 0, sizeof(DescribeHDRStaticInfoParams));
     memset(&m_internal_hdr_info, 0, sizeof(DescribeHDRStaticInfoParams));
-    memset(&m_pf_info, 0, sizeof(prefetch_info));
     m_demux_entries = 0;
     msg_thread_id = 0;
     async_thread_id = 0;
@@ -819,16 +829,6 @@ omx_vdec::omx_vdec(): m_error_propogated(false),
     m_color_space = EXCEPT_BT2020;
 
     init_color_aspects_map();
-
-    property_value[0] = '\0';
-    property_get("vendor.vidc.dec.pf.size", property_value, "0");
-    if (atoi(property_value))
-        m_pf_info.size_limit = atoi(property_value);
-
-    property_value[0] = '\0';
-    property_get("vendor.vidc.dec.pf.res", property_value, "0");
-    if (atoi(property_value))
-        m_pf_info.res_limit = atoi(property_value);
 }
 
 static const int event_type[] = {
@@ -917,9 +917,6 @@ omx_vdec::~omx_vdec()
 {
     m_pmem_info = NULL;
     DEBUG_PRINT_HIGH("In OMX vdec Destructor");
-
-    if (secure_mode)
-        drainPrefetchedBuffers();
 
     if (msg_thread_created) {
         DEBUG_PRINT_HIGH("Signalling close to OMX Msg Thread");
@@ -1863,10 +1860,6 @@ void omx_vdec::process_event_cb(void *ctxt)
                                         }
                                         pThis->m_debug.seq_count++;
 
-                                        if (pThis->secure_mode && pThis->m_cb.EventHandler && pThis->in_reconfig) {
-                                            pThis->prefetchNewBuffers(true);
-                                        }
-
                                         if (pThis->m_cb.EventHandler) {
                                             uint32_t frame_data[7];
                                             frame_data[0] = (p2 == OMX_IndexParamPortDefinition) ?
@@ -2110,7 +2103,7 @@ int omx_vdec::log_output_buffers(OMX_BUFFERHEADERTYPE *buffer) {
     buf_index = buffer - m_out_mem_ptr;
     bufaddr = (char *)drv_ctx.ptr_outputbuffer[buf_index].bufferaddr;
     if (dynamic_buf_mode && !secure_mode) {
-        bufaddr = ion_map(drv_ctx.ptr_outputbuffer[buf_index].pmem_fd,
+        bufaddr = dmabuf_map(drv_ctx.ptr_outputbuffer[buf_index].pmem_fd,
                           drv_ctx.ptr_outputbuffer[buf_index].buffer_len);
         //mmap returns (void *)-1 on failure and sets error code in errno.
         if (bufaddr == MAP_FAILED) {
@@ -2188,7 +2181,7 @@ int omx_vdec::log_output_buffers(OMX_BUFFERHEADERTYPE *buffer) {
     }
 
     if (dynamic_buf_mode && !secure_mode) {
-        ion_unmap(drv_ctx.ptr_outputbuffer[buf_index].pmem_fd, bufaddr,
+        dmabuf_unmap(drv_ctx.ptr_outputbuffer[buf_index].pmem_fd, bufaddr,
                   drv_ctx.ptr_outputbuffer[buf_index].buffer_len);
     }
     return 0;
@@ -5987,24 +5980,24 @@ OMX_ERRORTYPE  omx_vdec::component_tunnel_request(OMX_IN OMX_HANDLETYPE  hComp,
    ========================================================================== */
 OMX_ERRORTYPE omx_vdec::allocate_extradata()
 {
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
     if (drv_ctx.extradata_info.buffer_size) {
-        if (drv_ctx.extradata_info.ion.data_fd >= 0) {
+        if (drv_ctx.extradata_info.dma.data_fd >= 0) {
             free_extradata();
         }
         drv_ctx.extradata_info.size = (drv_ctx.extradata_info.size + 4095) & (~4095);
-        bool status = alloc_map_ion_memory(
+        bool status = alloc_map_dmabuf_memory(
                 drv_ctx.extradata_info.size,
-                &drv_ctx.extradata_info.ion,0);
+                &drv_ctx.extradata_info.dma,0);
         if (status == false) {
             DEBUG_PRINT_ERROR("Failed to alloc extradata memory");
             return OMX_ErrorInsufficientResources;
         }
-        drv_ctx.extradata_info.uaddr = (char *)ion_map(drv_ctx.extradata_info.ion.data_fd ,
+        drv_ctx.extradata_info.uaddr = (char *)dmabuf_map(drv_ctx.extradata_info.dma.data_fd ,
                                                        drv_ctx.extradata_info.size);
         if (drv_ctx.extradata_info.uaddr == MAP_FAILED) {
             DEBUG_PRINT_ERROR("Failed to map extradata memory");
-            free_ion_memory(&drv_ctx.extradata_info.ion);
+            free_dmabuf_memory(&drv_ctx.extradata_info.dma);
             return OMX_ErrorInsufficientResources;
         }
     }
@@ -6021,15 +6014,15 @@ OMX_ERRORTYPE omx_vdec::allocate_extradata()
 
 void omx_vdec::free_extradata()
 {
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
     if (drv_ctx.extradata_info.uaddr) {
-        ion_unmap(drv_ctx.extradata_info.ion.data_fd,
+        dmabuf_unmap(drv_ctx.extradata_info.dma.data_fd,
                   (void *)drv_ctx.extradata_info.uaddr,
                   drv_ctx.extradata_info.size);
-        free_ion_memory(&drv_ctx.extradata_info.ion);
+        free_dmabuf_memory(&drv_ctx.extradata_info.dma);
     }
     drv_ctx.extradata_info.uaddr = NULL;
-    drv_ctx.extradata_info.ion.data_fd = -1;
+    drv_ctx.extradata_info.dma.data_fd = -1;
 #endif
     if (m_other_extradata) {
         free(m_other_extradata);
@@ -6140,7 +6133,7 @@ OMX_ERRORTYPE  omx_vdec::use_output_buffer(
 
             if (!m_use_android_native_buffers) {
                 if (!secure_mode) {
-                    buff =  (OMX_U8*)ion_map(handle->fd, handle->size);
+                    buff =  (OMX_U8*)dmabuf_map(handle->fd, handle->size);
                     if (buff == MAP_FAILED) {
                         DEBUG_PRINT_ERROR("Failed to mmap pmem with fd = %d, size = %d", handle->fd, handle->size);
                         return OMX_ErrorInsufficientResources;
@@ -6164,23 +6157,23 @@ OMX_ERRORTYPE  omx_vdec::use_output_buffer(
 #endif
 
             if (!ouput_egl_buffers && !m_use_output_pmem) {
-#ifdef USE_ION
-                bool status = alloc_map_ion_memory(
+#ifdef USE_DMABUF_HEAP
+                bool status = alloc_map_dmabuf_memory(
                         drv_ctx.op_buf.buffer_size,
-                        &drv_ctx.op_buf_ion_info[i],
+                        &drv_ctx.op_buf_dma_info[i],
                         secure_mode ? SECURE_FLAGS_OUTPUT_BUFFER : 0);
                 if (status == false) {
-                    DEBUG_PRINT_ERROR("ION device fd is bad %d", drv_ctx.op_buf_ion_info[i].data_fd);
+                    DEBUG_PRINT_ERROR("DMA-BUF fd is bad %d", drv_ctx.op_buf_dma_info[i].data_fd);
                     return OMX_ErrorInsufficientResources;
                 }
                 drv_ctx.ptr_outputbuffer[i].pmem_fd = \
-                                      drv_ctx.op_buf_ion_info[i].data_fd;
+                                      drv_ctx.op_buf_dma_info[i].data_fd;
 #else
                 drv_ctx.ptr_outputbuffer[i].pmem_fd = \
                                       open (MEM_DEVICE,O_RDWR);
 
                 if (drv_ctx.ptr_outputbuffer[i].pmem_fd < 0) {
-                    DEBUG_PRINT_ERROR("ION/pmem buffer fd is bad %d", drv_ctx.ptr_outputbuffer[i].pmem_fd);
+                    DEBUG_PRINT_ERROR("DMA-BUF buffer fd is bad %d", drv_ctx.ptr_outputbuffer[i].pmem_fd);
                     return OMX_ErrorInsufficientResources;
                 }
 
@@ -6189,7 +6182,7 @@ OMX_ERRORTYPE  omx_vdec::use_output_buffer(
                     drv_ctx.ptr_outputbuffer[i].pmem_fd = \
                                           open (MEM_DEVICE,O_RDWR);
                     if (drv_ctx.ptr_outputbuffer[i].pmem_fd < 0) {
-                        DEBUG_PRINT_ERROR("ION/pmem buffer fd is bad %d", drv_ctx.ptr_outputbuffer[i].pmem_fd);
+                        DEBUG_PRINT_ERROR("DMA-BUF buffer fd is bad %d", drv_ctx.ptr_outputbuffer[i].pmem_fd);
                         return OMX_ErrorInsufficientResources;
                     }
                 }
@@ -6204,11 +6197,11 @@ OMX_ERRORTYPE  omx_vdec::use_output_buffer(
 #endif
                 if (!secure_mode) {
                     drv_ctx.ptr_outputbuffer[i].bufferaddr =
-                        (unsigned char *)ion_map(drv_ctx.ptr_outputbuffer[i].pmem_fd,
+                        (unsigned char *)dmabuf_map(drv_ctx.ptr_outputbuffer[i].pmem_fd,
                                                  drv_ctx.op_buf.buffer_size);
                     if (drv_ctx.ptr_outputbuffer[i].bufferaddr == MAP_FAILED) {
-#ifdef USE_ION
-                        free_ion_memory(&drv_ctx.op_buf_ion_info[i]);
+#ifdef USE_DMABUF_HEAP
+                        free_dmabuf_memory(&drv_ctx.op_buf_dma_info[i]);
 #endif
                         DEBUG_PRINT_ERROR("Unable to mmap output buffer");
                         return OMX_ErrorInsufficientResources;
@@ -6276,8 +6269,8 @@ OMX_ERRORTYPE  omx_vdec::use_output_buffer(
         if (extra_idx && (extra_idx < VIDEO_MAX_PLANES)) {
             plane[extra_idx].length = drv_ctx.extradata_info.buffer_size;
             plane[extra_idx].m.userptr = (long unsigned int) (drv_ctx.extradata_info.uaddr + i * drv_ctx.extradata_info.buffer_size);
-#ifdef USE_ION
-            plane[extra_idx].reserved[0] = drv_ctx.extradata_info.ion.data_fd;
+#ifdef USE_DMABUF_HEAP
+            plane[extra_idx].reserved[0] = drv_ctx.extradata_info.dma.data_fd;
 #endif
             plane[extra_idx].reserved[1] = i * drv_ctx.extradata_info.buffer_size;
             plane[extra_idx].data_offset = 0;
@@ -6584,7 +6577,7 @@ OMX_ERRORTYPE omx_vdec::free_input_buffer(OMX_BUFFERHEADERTYPE *bufferHdr)
                 DEBUG_PRINT_LOW("unmap the input buffer size=%u  address = %p",
                         (unsigned int)drv_ctx.ptr_inputbuffer[index].mmaped_size,
                         drv_ctx.ptr_inputbuffer[index].bufferaddr);
-                ion_unmap(drv_ctx.ptr_inputbuffer[index].pmem_fd,
+                dmabuf_unmap(drv_ctx.ptr_inputbuffer[index].pmem_fd,
                           drv_ctx.ptr_inputbuffer[index].bufferaddr,
                           drv_ctx.ptr_inputbuffer[index].mmaped_size);
             }
@@ -6594,7 +6587,7 @@ OMX_ERRORTYPE omx_vdec::free_input_buffer(OMX_BUFFERHEADERTYPE *bufferHdr)
                 native_handle_close(nh);
                 native_handle_delete(nh);
             } else {
-#ifndef USE_ION
+#ifndef USE_DMABUF_HEAP
                 // Close fd for non-secure and secure non-native-handle case
                 close(drv_ctx.ptr_inputbuffer[index].pmem_fd);
 #endif
@@ -6606,8 +6599,8 @@ OMX_ERRORTYPE omx_vdec::free_input_buffer(OMX_BUFFERHEADERTYPE *bufferHdr)
                 m_desc_buffer_ptr[index].buf_addr = NULL;
                 m_desc_buffer_ptr[index].desc_data_size = 0;
             }
-#ifdef USE_ION
-            free_ion_memory(&drv_ctx.ip_buf_ion_info[index]);
+#ifdef USE_DMABUF_HEAP
+            free_dmabuf_memory(&drv_ctx.ip_buf_dma_info[index]);
 #endif
             m_in_alloc_cnt--;
         }
@@ -6650,7 +6643,7 @@ OMX_ERRORTYPE omx_vdec::free_output_buffer(OMX_BUFFERHEADERTYPE *bufferHdr)
             if (m_enable_android_native_buffers) {
                 if (!secure_mode) {
                     if (drv_ctx.ptr_outputbuffer[index].pmem_fd > 0) {
-                        ion_unmap(drv_ctx.ptr_outputbuffer[index].pmem_fd,
+                        dmabuf_unmap(drv_ctx.ptr_outputbuffer[index].pmem_fd,
                                   drv_ctx.ptr_outputbuffer[index].bufferaddr,
                                   drv_ctx.ptr_outputbuffer[index].mmaped_size);
                     }
@@ -6667,18 +6660,17 @@ OMX_ERRORTYPE omx_vdec::free_output_buffer(OMX_BUFFERHEADERTYPE *bufferHdr)
                                 DEBUG_PRINT_LOW("unmap the ouput buffer size=%u  address = %p",
                                         (unsigned int)drv_ctx.op_buf_map_info[index].map_size,
                                         drv_ctx.op_buf_map_info[index].base_address);
-                                ion_unmap(drv_ctx.ptr_outputbuffer[index].pmem_fd,
+                                dmabuf_unmap(drv_ctx.ptr_outputbuffer[index].pmem_fd,
                                           drv_ctx.op_buf_map_info[index].base_address,
                                           drv_ctx.op_buf_map_info[index].map_size);
                             }
                             drv_ctx.ptr_outputbuffer[index].pmem_fd = -1;
-#ifdef USE_ION
-                            free_ion_memory(&drv_ctx.op_buf_ion_info[index]);
+#ifdef USE_DMABUF_HEAP
+                            free_dmabuf_memory(&drv_ctx.op_buf_dma_info[index]);
 #endif
                         } else {
-                            drv_ctx.op_buf_ion_info[index].dev_fd = -1;
-                            drv_ctx.op_buf_ion_info[index].ion_alloc_data.handle = 0;
-                            drv_ctx.op_buf_ion_info[index].data_fd = -1;
+                            drv_ctx.op_buf_dma_info[index].dev_fd = -1;
+                            drv_ctx.op_buf_dma_info[index].data_fd = -1;
                         }
                         drv_ctx.op_buf_map_info[index].free_buffer = false;
                         drv_ctx.op_buf_map_info[index].base_address = NULL;
@@ -6691,13 +6683,13 @@ OMX_ERRORTYPE omx_vdec::free_output_buffer(OMX_BUFFERHEADERTYPE *bufferHdr)
                             DEBUG_PRINT_LOW("unmap the ouput buffer size=%u  address = %p",
                                     (unsigned int)drv_ctx.ptr_outputbuffer[index].mmaped_size * drv_ctx.op_buf.actualcount,
                                     drv_ctx.ptr_outputbuffer[index].bufferaddr);
-                            ion_unmap(drv_ctx.ptr_outputbuffer[index].pmem_fd,
+                            dmabuf_unmap(drv_ctx.ptr_outputbuffer[index].pmem_fd,
                                       drv_ctx.ptr_outputbuffer[index].bufferaddr,
                                       drv_ctx.ptr_outputbuffer[index].mmaped_size * drv_ctx.op_buf.actualcount); //TODO - Vas
                         }
                         drv_ctx.ptr_outputbuffer[index].pmem_fd = -1;
-#ifdef USE_ION
-                        free_ion_memory(&drv_ctx.op_buf_ion_info[index]);
+#ifdef USE_DMABUF_HEAP
+                        free_dmabuf_memory(&drv_ctx.op_buf_dma_info[index]);
 #endif
                     }
                 }
@@ -6844,20 +6836,20 @@ OMX_ERRORTYPE  omx_vdec::allocate_input_buffer(
         if (drv_ctx.ptr_inputbuffer == NULL) {
             return OMX_ErrorInsufficientResources;
         }
-#ifdef USE_ION
-        drv_ctx.ip_buf_ion_info = (struct vdec_ion *) \
-                      calloc ((sizeof (struct vdec_ion)),drv_ctx.ip_buf.actualcount);
+#ifdef USE_DMABUF_HEAP
+        drv_ctx.ip_buf_dma_info = (struct vdec_dmabuf *) \
+                      calloc ((sizeof (struct vdec_dmabuf)),drv_ctx.ip_buf.actualcount);
 
-        if (drv_ctx.ip_buf_ion_info == NULL) {
+        if (drv_ctx.ip_buf_dma_info == NULL) {
             return OMX_ErrorInsufficientResources;
         }
 #endif
 
         for (i=0; i < drv_ctx.ip_buf.actualcount; i++) {
             drv_ctx.ptr_inputbuffer [i].pmem_fd = -1;
-#ifdef USE_ION
-            drv_ctx.ip_buf_ion_info[i].data_fd = -1;
-            drv_ctx.ip_buf_ion_info[i].dev_fd = -1;
+#ifdef USE_DMABUF_HEAP
+            drv_ctx.ip_buf_dma_info[i].data_fd = -1;
+            drv_ctx.ip_buf_dma_info[i].dev_fd = -1;
 #endif
         }
     }
@@ -6874,17 +6866,17 @@ OMX_ERRORTYPE  omx_vdec::allocate_input_buffer(
         struct v4l2_plane plane;
         int rc;
         DEBUG_PRINT_LOW("Allocate input Buffer");
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
         align_size = drv_ctx.ip_buf.buffer_size + 512;
         align_size = (align_size + drv_ctx.ip_buf.alignment - 1)&(~(drv_ctx.ip_buf.alignment - 1));
-        bool status = alloc_map_ion_memory(
+        bool status = alloc_map_dmabuf_memory(
                 drv_ctx.ip_buf.buffer_size,
-                &drv_ctx.ip_buf_ion_info[i],
-                secure_mode ? SECURE_FLAGS_INPUT_BUFFER : ION_FLAG_CACHED);
+                &drv_ctx.ip_buf_dma_info[i],
+                secure_mode ? SECURE_FLAGS_INPUT_BUFFER : VIDC_DMA_FLAG_CACHED);
         if (status == false) {
             return OMX_ErrorInsufficientResources;
         }
-        pmem_fd = drv_ctx.ip_buf_ion_info[i].data_fd;
+        pmem_fd = drv_ctx.ip_buf_dma_info[i].data_fd;
 #else
         pmem_fd = open (MEM_DEVICE,O_RDWR);
 
@@ -6910,11 +6902,11 @@ OMX_ERRORTYPE  omx_vdec::allocate_input_buffer(
         }
 #endif
         if (!secure_mode) {
-            buf_addr = (unsigned char *)ion_map(pmem_fd,
+            buf_addr = (unsigned char *)dmabuf_map(pmem_fd,
                     drv_ctx.ip_buf.buffer_size);
             if (buf_addr == MAP_FAILED) {
-#ifdef USE_ION
-                free_ion_memory(&drv_ctx.ip_buf_ion_info[i]);
+#ifdef USE_DMABUF_HEAP
+                free_dmabuf_memory(&drv_ctx.ip_buf_dma_info[i]);
 #else
                 close(pmem_fd);
 #endif
@@ -6968,7 +6960,7 @@ OMX_ERRORTYPE  omx_vdec::allocate_input_buffer(
             nh->data[0] = drv_ctx.ptr_inputbuffer[i].pmem_fd;
             input->pBuffer = (OMX_U8 *)nh;
         } else if (secure_mode || m_input_pass_buffer_fd) {
-            /*Legacy method, pass ion fd stashed directly in pBuffer*/
+            /*Legacy method, pass dma-buf fd stashed directly in pBuffer*/
             input->pBuffer = (OMX_U8 *)(intptr_t)drv_ctx.ptr_inputbuffer[i].pmem_fd;
         } else {
             input->pBuffer           = (OMX_U8 *)buf_addr;
@@ -7019,10 +7011,8 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
     unsigned                         i= 0; // Temporary counter
     struct vdec_setbuffer_cmd setbuffers;
     int extra_idx = 0;
-#ifdef USE_ION
-    int ion_device_fd =-1;
-    struct ion_allocation_data ion_alloc_data;
-    struct ion_fd_data fd_ion_data;
+#ifdef USE_DMABUF_HEAP
+    struct vidc_dma_alloc_info dma_alloc_data;
 #endif
     if (!m_out_mem_ptr) {
         DEBUG_PRINT_HIGH("Allocate o/p buffer Header: Cnt(%d) Sz(%u)",
@@ -7070,9 +7060,9 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
         unsigned int idx = 0;
         DEBUG_PRINT_LOW("block_count = %d block_buf_count = %d last_block_buf_count = %d",
             block_count, block_buf_count, last_block_buf_count);
-#ifdef USE_ION
-        struct vdec_ion op_buf_ion_info_temp[MAX_NUM_INPUT_OUTPUT_BUFFERS];
-        int cache_flag = client_buffers.is_color_conversion_enabled() ? 0 : ION_FLAG_CACHED;
+#ifdef USE_DMABUF_HEAP
+        struct vdec_dmabuf op_buf_dma_info_temp[MAX_NUM_INPUT_OUTPUT_BUFFERS];
+        int cache_flag = client_buffers.is_color_conversion_enabled() ? 0 : VIDC_DMA_FLAG_CACHED;
         for (; idx < block_count; idx++) {
             int cnt = ((idx == block_count - 1) && last_block_buf_count) ?
                 last_block_buf_count : block_buf_count;
@@ -7081,22 +7071,22 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
             // of the YUVs. Output buffers are cache-invalidated in driver.
             // If color-conversion is involved, Only the C2D output buffers are cached, no
             // need to cache the decoder's output buffers
-            bool status = alloc_map_ion_memory(
+            bool status = alloc_map_dmabuf_memory(
                     alloc_size[idx],
-                    &op_buf_ion_info_temp[idx],
+                    &op_buf_dma_info_temp[idx],
                     (secure_mode && !secure_scaling_to_non_secure_opb) ?
                     SECURE_FLAGS_OUTPUT_BUFFER : cache_flag);
-            if (op_buf_ion_info_temp[idx].dev_fd < 0) {
+            if (op_buf_dma_info_temp[idx].dev_fd < 0) {
                 DEBUG_PRINT_LOW("Failed to allocate chunk %ul size = %d", idx, alloc_size[idx]);
                 break;
             }
-            pmem_fd[idx] = op_buf_ion_info_temp[idx].data_fd;
+            pmem_fd[idx] = op_buf_dma_info_temp[idx].data_fd;
             DEBUG_PRINT_LOW("Allocated chunk %ul fd = %ul size = %d", idx, pmem_fd[idx], alloc_size[idx]);
         }
         if (idx != block_count) {
             for (OMX_U32 i = 0; i < idx; i++) {
                 close(pmem_fd[i]);
-                free_ion_memory(&op_buf_ion_info_temp[i]);
+                free_dmabuf_memory(&op_buf_dma_info_temp[i]);
             }
             return OMX_ErrorInsufficientResources;
         }
@@ -7129,14 +7119,14 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
         if (!secure_mode) {
             idx = 0;
             for (; idx < block_count; idx++) {
-                pmem_baseaddress_temp[idx] = (unsigned char *)ion_map(pmem_fd[idx],
+                pmem_baseaddress_temp[idx] = (unsigned char *)dmabuf_map(pmem_fd[idx],
                         alloc_size[idx]);
 
                 if (pmem_baseaddress_temp[idx] == MAP_FAILED) {
                     DEBUG_PRINT_ERROR("MMAP failed for Size %u for fd = %d",
                             (unsigned int)alloc_size[idx], pmem_fd[idx]);
-#ifdef USE_ION
-                    free_ion_memory(&op_buf_ion_info_temp[idx]);
+#ifdef USE_DMABUF_HEAP
+                    free_dmabuf_memory(&op_buf_dma_info_temp[idx]);
 #endif
                     break;
                 }
@@ -7145,8 +7135,8 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
                 for (i = 0; i < idx; i++) {
                     munmap(pmem_baseaddress_temp[idx], alloc_size[idx]);
                     close(pmem_fd[i]);
-#ifdef USE_ION
-                    free_ion_memory(&op_buf_ion_info_temp[i]);
+#ifdef USE_DMABUF_HEAP
+                    free_dmabuf_memory(&op_buf_dma_info_temp[i]);
 #endif
                 }
                 return OMX_ErrorInsufficientResources;
@@ -7169,17 +7159,17 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
             return OMX_ErrorInsufficientResources;
         }
 
-#ifdef USE_ION
-        drv_ctx.op_buf_ion_info = (struct vdec_ion *)\
-                      calloc (sizeof(struct vdec_ion),
+#ifdef USE_DMABUF_HEAP
+        drv_ctx.op_buf_dma_info = (struct vdec_dmabuf *)\
+                      calloc (sizeof(struct vdec_dmabuf),
                               drv_ctx.op_buf.actualcount);
-        if (!drv_ctx.op_buf_ion_info) {
-            DEBUG_PRINT_ERROR("Failed to alloc drv_ctx.op_buf_ion_info");
+        if (!drv_ctx.op_buf_dma_info) {
+            DEBUG_PRINT_ERROR("Failed to alloc drv_ctx.op_buf_dma_info");
             return OMX_ErrorInsufficientResources;
         }
 #endif
-        drv_ctx.op_buf_map_info = (struct vdec_ion_map_info *)\
-                      calloc (sizeof(struct vdec_ion_map_info),
+        drv_ctx.op_buf_map_info = (struct vdec_dmabuf_map_info *)\
+                      calloc (sizeof(struct vdec_dmabuf_map_info),
                               drv_ctx.op_buf.actualcount);
         if (!drv_ctx.op_buf_map_info) {
             DEBUG_PRINT_ERROR("Failed to alloc drv_ctx.op_buf_map_info");
@@ -7233,10 +7223,10 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
                 int block_idx = i / block_buf_count;
                 drv_ctx.ptr_outputbuffer[i].pmem_fd = pmem_fd[block_idx];
                 m_pmem_info[i].pmem_fd = pmem_fd[block_idx];
-#ifdef USE_ION
-                drv_ctx.op_buf_ion_info[i].dev_fd = op_buf_ion_info_temp[block_idx].dev_fd;
-                drv_ctx.op_buf_ion_info[i].ion_alloc_data = op_buf_ion_info_temp[block_idx].ion_alloc_data;
-                drv_ctx.op_buf_ion_info[i].data_fd = op_buf_ion_info_temp[block_idx].data_fd;
+#ifdef USE_DMABUF_HEAP
+                drv_ctx.op_buf_dma_info[i].dev_fd = op_buf_dma_info_temp[block_idx].dev_fd;
+                drv_ctx.op_buf_dma_info[i].dma_alloc_data = op_buf_dma_info_temp[block_idx].dma_alloc_data;
+                drv_ctx.op_buf_dma_info[i].data_fd = op_buf_dma_info_temp[block_idx].data_fd;
 #endif
                 drv_ctx.op_buf_map_info[i].free_buffer = !(i % block_buf_count);
                 drv_ctx.op_buf_map_info[i].base_address = pmem_baseaddress_temp[block_idx];
@@ -7282,11 +7272,11 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
                 free(drv_ctx.ptr_respbuffer);
                 drv_ctx.ptr_respbuffer = NULL;
             }
-#ifdef USE_ION
-            if (drv_ctx.op_buf_ion_info) {
-                DEBUG_PRINT_LOW("Free o/p ion context");
-                free(drv_ctx.op_buf_ion_info);
-                drv_ctx.op_buf_ion_info = NULL;
+#ifdef USE_DMABUF_HEAP
+            if (drv_ctx.op_buf_dma_info) {
+                DEBUG_PRINT_LOW("Free o/p dma-buf context");
+                free(drv_ctx.op_buf_dma_info);
+                drv_ctx.op_buf_dma_info = NULL;
             }
 #endif
             free(drv_ctx.op_buf_map_info);
@@ -7316,9 +7306,9 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
 
             *bufferHdr = (m_out_mem_ptr + i );
             if (secure_mode) {
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
                 drv_ctx.ptr_outputbuffer[i].bufferaddr =
-                    (OMX_U8 *)(intptr_t)drv_ctx.op_buf_ion_info[i].data_fd;
+                    (OMX_U8 *)(intptr_t)drv_ctx.op_buf_dma_info[i].data_fd;
 #else
                 drv_ctx.ptr_outputbuffer[i].bufferaddr = *bufferHdr;
 #endif
@@ -7331,8 +7321,8 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
             plane[0].length = drv_ctx.op_buf.buffer_size;
             plane[0].m.userptr = (unsigned long)drv_ctx.ptr_outputbuffer[i].bufferaddr -
                 (unsigned long)drv_ctx.ptr_outputbuffer[i].offset;
-#ifdef USE_ION
-            plane[0].reserved[0] = drv_ctx.op_buf_ion_info[i].data_fd;
+#ifdef USE_DMABUF_HEAP
+            plane[0].reserved[0] = drv_ctx.op_buf_dma_info[i].data_fd;
 #endif
             plane[0].reserved[1] = drv_ctx.op_buf_map_info[i].offset;
             plane[0].data_offset = 0;
@@ -7340,8 +7330,8 @@ OMX_ERRORTYPE  omx_vdec::allocate_output_buffer(
             if (extra_idx && (extra_idx < VIDEO_MAX_PLANES)) {
                 plane[extra_idx].length = drv_ctx.extradata_info.buffer_size;
                 plane[extra_idx].m.userptr = (long unsigned int) (drv_ctx.extradata_info.uaddr + i * drv_ctx.extradata_info.buffer_size);
-#ifdef USE_ION
-                plane[extra_idx].reserved[0] = drv_ctx.extradata_info.ion.data_fd;
+#ifdef USE_DMABUF_HEAP
+                plane[extra_idx].reserved[0] = drv_ctx.extradata_info.dma.data_fd;
 #endif
                 plane[extra_idx].reserved[1] = i * drv_ctx.extradata_info.buffer_size;
                 plane[extra_idx].data_offset = 0;
@@ -8184,8 +8174,8 @@ OMX_ERRORTYPE  omx_vdec::fill_this_buffer_proxy(
         plane[extra_idx].bytesused = 0;
         plane[extra_idx].length = drv_ctx.extradata_info.buffer_size;
         plane[extra_idx].m.userptr = (long unsigned int) (drv_ctx.extradata_info.uaddr + nPortIndex * drv_ctx.extradata_info.buffer_size);
-#ifdef USE_ION
-        plane[extra_idx].reserved[0] = drv_ctx.extradata_info.ion.data_fd;
+#ifdef USE_DMABUF_HEAP
+        plane[extra_idx].reserved[0] = drv_ctx.extradata_info.dma.data_fd;
 #endif
         plane[extra_idx].reserved[1] = nPortIndex * drv_ctx.extradata_info.buffer_size;
         plane[extra_idx].data_offset = 0;
@@ -8209,8 +8199,6 @@ OMX_ERRORTYPE  omx_vdec::fill_this_buffer_proxy(
           return OMX_ErrorHardware;
         }
     }
-    if (secure_mode)
-        prefetchNewBuffers(false);
 
     return OMX_ErrorNone;
 }
@@ -10199,26 +10187,26 @@ OMX_ERRORTYPE omx_vdec::push_input_vc1(OMX_HANDLETYPE hComp)
 }
 /* ======================================================================
    FUNCTION
-   omx_vdec::ion_map
+   omx_vdec::dmabuf_map
 
    DESCRIPTION
    Map the memory and run the ioctl SYNC operations
-   on ION fd with DMA_BUF_IOCTL_SYNC
+   on DMA-BUF fd with DMA_BUF_IOCTL_SYNC
 
    PARAMETERS
-   fd    : ION fd
+   fd    : DMA-BUF fd
    len   : Lenth of the memory
 
    RETURN VALUE
    ERROR: mapped memory pointer
 
    ========================================================================== */
-char *omx_vdec::ion_map(int fd, int len)
+char *omx_vdec::dmabuf_map(int fd, int len)
 {
     char *bufaddr = (char*)mmap(NULL, len, PROT_READ|PROT_WRITE,
                                 MAP_SHARED, fd, 0);
     if (bufaddr != MAP_FAILED) {
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
     do_cache_operations(fd);
 #endif
     }
@@ -10227,13 +10215,13 @@ char *omx_vdec::ion_map(int fd, int len)
 
 /* ======================================================================
    FUNCTION
-   omx_vdec::ion_unmap
+   omx_vdec::dmabuf_unmap
 
    DESCRIPTION
    Unmap the memory
 
    PARAMETERS
-   fd      : ION fd
+   fd      : DMA-BUF fd
    bufaddr : buffer address
    len     : Lenth of the memory
 
@@ -10241,7 +10229,7 @@ char *omx_vdec::ion_map(int fd, int len)
    OMX_Error*
 
    ========================================================================== */
-OMX_ERRORTYPE omx_vdec::ion_unmap(int fd, void *bufaddr, int len)
+OMX_ERRORTYPE omx_vdec::dmabuf_unmap(int fd, void *bufaddr, int len)
 {
     do_cache_operations(fd);
 
@@ -10252,7 +10240,7 @@ OMX_ERRORTYPE omx_vdec::ion_unmap(int fd, void *bufaddr, int len)
     return OMX_ErrorNone;
 }
 
-#ifndef USE_ION
+#ifndef USE_DMABUF_HEAP
 bool omx_vdec::align_pmem_buffers(int pmem_fd, OMX_U32 buffer_size,
         OMX_U32 alignment)
 {
@@ -10270,78 +10258,63 @@ bool omx_vdec::align_pmem_buffers(int pmem_fd, OMX_U32 buffer_size,
     return true;
 }
 #endif
-#ifdef USE_ION
-bool omx_vdec::alloc_map_ion_memory(OMX_U32 buffer_size, vdec_ion *ion_info, int flag)
-
+#ifdef USE_DMABUF_HEAP
+bool omx_vdec::alloc_map_dmabuf_memory(OMX_U32 buffer_size, vdec_dmabuf *dma_info, int flag)
 {
     int rc = -EINVAL;
-    int ion_dev_flag;
-    struct vdec_ion ion_buf_info;
 
-    if (!ion_info || buffer_size <= 0) {
-        DEBUG_PRINT_ERROR("Invalid arguments to alloc_map_ion_memory");
+    if (!dma_info || buffer_size <= 0) {
+        DEBUG_PRINT_ERROR("Invalid arguments to alloc_map_dmabuf_memory");
         return false;
     }
 
-    ion_info->dev_fd = ion_open();
-    if (ion_info->dev_fd < 0) {
-        DEBUG_PRINT_ERROR("opening ion device failed with ion_fd = %d", ion_info->dev_fd);
+    bool is_secure = secure_mode && (flag & VIDC_DMA_FLAG_SECURE);
+    dma_info->data_fd = -1;
+    dma_info->dev_fd = vidc_dma_heap_open(is_secure);
+    if (dma_info->dev_fd < 0) {
+        DEBUG_PRINT_ERROR("opening dma_heap device failed: %d", dma_info->dev_fd);
         return false;
     }
 
-    ion_info->ion_alloc_data.flags = flag;
-    ion_info->ion_alloc_data.len = buffer_size;
+    dma_info->dma_alloc_data.flags = flag;
+    dma_info->dma_alloc_data.len = (buffer_size + 4095U) & ~4095U;
 
-    ion_info->ion_alloc_data.heap_id_mask = ION_HEAP(ION_SYSTEM_HEAP_ID);
-    if (secure_mode && (ion_info->ion_alloc_data.flags & ION_FLAG_SECURE)) {
-        ion_info->ion_alloc_data.heap_id_mask = ION_HEAP(MEM_HEAP_ID);
-    }
-
-    /* Use secure display cma heap for obvious reasons. */
-    if (ion_info->ion_alloc_data.flags & ION_FLAG_CP_BITSTREAM) {
-        ion_info->ion_alloc_data.heap_id_mask |= ION_HEAP(ION_SECURE_DISPLAY_HEAP_ID);
-    }
-
-    rc = ion_alloc_fd(ion_info->dev_fd, ion_info->ion_alloc_data.len, 0,
-                      ion_info->ion_alloc_data.heap_id_mask, ion_info->ion_alloc_data.flags,
-                      &ion_info->data_fd);
-
-    if (rc || ion_info->data_fd < 0) {
-        DEBUG_PRINT_ERROR("ION ALLOC memory failed");
-        ion_close(ion_info->dev_fd);
-        ion_info->data_fd = -1;
-        ion_info->dev_fd = -1;
+    rc = vidc_dma_heap_alloc(dma_info->dev_fd, dma_info->dma_alloc_data.len,
+                             &dma_info->data_fd);
+    if (rc || dma_info->data_fd < 0) {
+        DEBUG_PRINT_ERROR("DMA-BUF heap alloc failed: rc=%d len=%zu",
+                          rc, (size_t)dma_info->dma_alloc_data.len);
+        close(dma_info->dev_fd);
+        dma_info->data_fd = -1;
+        dma_info->dev_fd = -1;
         return false;
     }
 
-    DEBUG_PRINT_HIGH("Alloc ion memory: fd (dev:%d data:%d) len %d flags %#x mask %#x",
-                     ion_info->dev_fd, ion_info->data_fd, (unsigned int)ion_info->ion_alloc_data.len,
-                     (unsigned int)ion_info->ion_alloc_data.flags,
-                     (unsigned int)ion_info->ion_alloc_data.heap_id_mask);
+    DEBUG_PRINT_HIGH("Alloc dma_heap memory: fd (heap:%d buf:%d) len %u flags %#x",
+                     dma_info->dev_fd, dma_info->data_fd,
+                     (unsigned int)dma_info->dma_alloc_data.len,
+                     (unsigned int)dma_info->dma_alloc_data.flags);
 
     return true;
 }
 
-void omx_vdec::free_ion_memory(struct vdec_ion *buf_ion_info)
+void omx_vdec::free_dmabuf_memory(struct vdec_dmabuf *buf_dma_info)
 {
-
-    if (!buf_ion_info) {
-        DEBUG_PRINT_ERROR("ION: free called with invalid fd/allocdata");
+    if (!buf_dma_info) {
+        DEBUG_PRINT_ERROR("DMA-HEAP: free called with invalid info");
         return;
     }
-    DEBUG_PRINT_HIGH("Free ion memory: mmap fd %d ion_dev fd %d len %d flags %#x mask %#x",
-        buf_ion_info->data_fd, buf_ion_info->dev_fd,
-        (unsigned int)buf_ion_info->ion_alloc_data.len,
-        (unsigned int)buf_ion_info->ion_alloc_data.flags,
-        (unsigned int)buf_ion_info->ion_alloc_data.heap_id_mask);
+    DEBUG_PRINT_HIGH("Free dma_heap memory: buf fd %d heap fd %d len %u",
+        buf_dma_info->data_fd, buf_dma_info->dev_fd,
+        (unsigned int)buf_dma_info->dma_alloc_data.len);
 
-    if (buf_ion_info->data_fd >= 0) {
-        close(buf_ion_info->data_fd);
-        buf_ion_info->data_fd = -1;
+    if (buf_dma_info->data_fd >= 0) {
+        close(buf_dma_info->data_fd);
+        buf_dma_info->data_fd = -1;
     }
-    if (buf_ion_info->dev_fd >= 0) {
-        ion_close(buf_ion_info->dev_fd);
-        buf_ion_info->dev_fd = -1;
+    if (buf_dma_info->dev_fd >= 0) {
+        close(buf_dma_info->dev_fd);
+        buf_dma_info->dev_fd = -1;
     }
 }
 void omx_vdec::do_cache_operations(int fd)
@@ -10386,11 +10359,11 @@ void omx_vdec::free_output_buffer_header()
         free (drv_ctx.ptr_outputbuffer);
         drv_ctx.ptr_outputbuffer = NULL;
     }
-#ifdef USE_ION
-    if (drv_ctx.op_buf_ion_info) {
-        DEBUG_PRINT_LOW("Free o/p ion context");
-        free(drv_ctx.op_buf_ion_info);
-        drv_ctx.op_buf_ion_info = NULL;
+#ifdef USE_DMABUF_HEAP
+    if (drv_ctx.op_buf_dma_info) {
+        DEBUG_PRINT_LOW("Free o/p dma-buf context");
+        free(drv_ctx.op_buf_dma_info);
+        drv_ctx.op_buf_dma_info = NULL;
     }
 #endif
     free(drv_ctx.op_buf_map_info);
@@ -10436,11 +10409,11 @@ void omx_vdec::free_input_buffer_header()
         free (drv_ctx.ptr_inputbuffer);
         drv_ctx.ptr_inputbuffer = NULL;
     }
-#ifdef USE_ION
-    if (drv_ctx.ip_buf_ion_info) {
-        DEBUG_PRINT_LOW("Free ion context");
-        free(drv_ctx.ip_buf_ion_info);
-        drv_ctx.ip_buf_ion_info = NULL;
+#ifdef USE_DMABUF_HEAP
+    if (drv_ctx.ip_buf_dma_info) {
+        DEBUG_PRINT_LOW("Free dma-buf context");
+        free(drv_ctx.ip_buf_dma_info);
+        drv_ctx.ip_buf_dma_info = NULL;
     }
 #endif
 }
@@ -10870,11 +10843,11 @@ OMX_ERRORTYPE omx_vdec::allocate_output_headers()
             return OMX_ErrorInsufficientResources;
         }
 
-#ifdef USE_ION
-        drv_ctx.op_buf_ion_info = (struct vdec_ion * ) \
-                      calloc (sizeof(struct vdec_ion),drv_ctx.op_buf.actualcount);
-        if (!drv_ctx.op_buf_ion_info) {
-            DEBUG_PRINT_ERROR("Failed to alloc drv_ctx.op_buf_ion_info");
+#ifdef USE_DMABUF_HEAP
+        drv_ctx.op_buf_dma_info = (struct vdec_dmabuf * ) \
+                      calloc (sizeof(struct vdec_dmabuf),drv_ctx.op_buf.actualcount);
+        if (!drv_ctx.op_buf_dma_info) {
+            DEBUG_PRINT_ERROR("Failed to alloc drv_ctx.op_buf_dma_info");
             free(pPtr); pPtr = NULL;
             free(drv_ctx.ptr_outputbuffer); drv_ctx.ptr_outputbuffer = NULL;
             free(drv_ctx.ptr_respbuffer); drv_ctx.ptr_respbuffer = NULL;
@@ -10927,9 +10900,9 @@ OMX_ERRORTYPE omx_vdec::allocate_output_headers()
                 pPMEMInfo->pmem_fd = -1;
                 bufHdr->pPlatformPrivate = pPlatformList;
                 drv_ctx.ptr_outputbuffer[i].pmem_fd = -1;
-#ifdef USE_ION
-                drv_ctx.op_buf_ion_info[i].dev_fd =-1;
-                drv_ctx.op_buf_ion_info[i].data_fd =-1;
+#ifdef USE_DMABUF_HEAP
+                drv_ctx.op_buf_dma_info[i].dev_fd =-1;
+                drv_ctx.op_buf_dma_info[i].data_fd =-1;
 #endif
                 /*Create a mapping between buffers*/
                 bufHdr->pOutputPortPrivate = &drv_ctx.ptr_respbuffer[i];
@@ -10960,11 +10933,11 @@ OMX_ERRORTYPE omx_vdec::allocate_output_headers()
                 free(drv_ctx.ptr_respbuffer);
                 drv_ctx.ptr_respbuffer = NULL;
             }
-#ifdef USE_ION
-            if (drv_ctx.op_buf_ion_info) {
-                DEBUG_PRINT_LOW("Free o/p ion context");
-                free(drv_ctx.op_buf_ion_info);
-                drv_ctx.op_buf_ion_info = NULL;
+#ifdef USE_DMABUF_HEAP
+            if (drv_ctx.op_buf_dma_info) {
+                DEBUG_PRINT_LOW("Free o/p dma-buf context");
+                free(drv_ctx.op_buf_dma_info);
+                drv_ctx.op_buf_dma_info = NULL;
             }
 #endif
             free(drv_ctx.op_buf_map_info);
@@ -11631,7 +11604,7 @@ void omx_vdec::handle_extradata(OMX_BUFFERHEADERTYPE *p_buf_hdr)
         return;
     }
     if (!secure_mode) {
-        pBuffer = (OMX_U8*)ion_map(drv_ctx.ptr_outputbuffer[buf_index].pmem_fd,
+        pBuffer = (OMX_U8*)dmabuf_map(drv_ctx.ptr_outputbuffer[buf_index].pmem_fd,
                                    drv_ctx.ptr_outputbuffer[buf_index].buffer_len);
         if (pBuffer == MAP_FAILED) {
             DEBUG_PRINT_ERROR("handle_extradata output buffer mmap failed - errno: %d", errno);
@@ -11974,7 +11947,7 @@ unrecognized_extradata:
         ptr_extradatabuff = (struct vdec_output_frameinfo *)p_buf_hdr->pOutputPortPrivate;
         ptr_extradatabuff->metadata_info.metabufaddr = (void *)p_extradata;
         ptr_extradatabuff->metadata_info.size = drv_ctx.extradata_info.buffer_size;
-        ptr_extradatabuff->metadata_info.fd = drv_ctx.extradata_info.ion.data_fd;
+        ptr_extradatabuff->metadata_info.fd = drv_ctx.extradata_info.dma.data_fd;
         ptr_extradatabuff->metadata_info.offset = buf_index * drv_ctx.extradata_info.buffer_size;
         ptr_extradatabuff->metadata_info.buffer_size = drv_ctx.extradata_info.size;
     }
@@ -12795,8 +12768,8 @@ void omx_vdec::allocate_color_convert_buf::init_members()
     memset(m_platform_entry_client,0,sizeof(m_platform_entry_client));
     memset(m_pmem_info_client,0,sizeof(m_pmem_info_client));
     memset(m_out_mem_ptr_client,0,sizeof(m_out_mem_ptr_client));
-#ifdef USE_ION
-    memset(op_buf_ion_info,0,sizeof(m_platform_entry_client));
+#ifdef USE_DMABUF_HEAP
+    memset(op_buf_dma_info,0,sizeof(m_platform_entry_client));
 #endif
     for (int i = 0; i < MAX_COUNT; i++)
         pmem_fd[i] = -1;
@@ -13005,11 +12978,11 @@ OMX_BUFFERHEADERTYPE* omx_vdec::allocate_color_convert_buf::get_il_buf_hdr()
         bool status;
         if (!omx->in_reconfig && !omx->output_flush_progress && bufadd->nFilledLen) {
             pthread_mutex_lock(&omx->c_lock);
-            omx->do_cache_operations(omx->drv_ctx.op_buf_ion_info[index].data_fd);
+            omx->do_cache_operations(omx->drv_ctx.op_buf_dma_info[index].data_fd);
             status = c2d.convert(omx->drv_ctx.ptr_outputbuffer[index].pmem_fd,
                     omx->drv_ctx.op_buf_map_info[index].base_address, bufadd->pBuffer, pmem_fd[index],
                     pmem_baseaddress[index], pmem_baseaddress[index]);
-            omx->do_cache_operations(omx->drv_ctx.op_buf_ion_info[index].data_fd);
+            omx->do_cache_operations(omx->drv_ctx.op_buf_dma_info[index].data_fd);
             if (!status) {
                 DEBUG_PRINT_ERROR("Failed color conversion %d", status);
                 m_out_mem_ptr_client[index].nFilledLen = 0;
@@ -13130,16 +13103,16 @@ OMX_ERRORTYPE omx_vdec::allocate_color_convert_buf::free_output_buffer(
         return OMX_ErrorBadParameter;
     }
     if (pmem_fd[index] >= 0) {
-        if (omx->ion_unmap(pmem_fd[index],pmem_baseaddress[index], buffer_size_req) != OMX_ErrorNone) {
+        if (omx->dmabuf_unmap(pmem_fd[index],pmem_baseaddress[index], buffer_size_req) != OMX_ErrorNone) {
             return OMX_ErrorInsufficientResources;
         }
-#ifndef USE_ION
+#ifndef USE_DMABUF_HEAP
         close(pmem_fd[index]);
 #endif
     }
     pmem_fd[index] = -1;
-#ifdef USE_ION
-    omx->free_ion_memory(&op_buf_ion_info[index]);
+#ifdef USE_DMABUF_HEAP
+    omx->free_dmabuf_memory(&op_buf_dma_info[index]);
 #endif
     if (allocated_count > 0)
         allocated_count--;
@@ -13191,25 +13164,25 @@ OMX_ERRORTYPE omx_vdec::allocate_color_convert_buf::allocate_buffers_color_conve
         return OMX_ErrorUndefined;
     }
     unsigned int i = allocated_count;
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
     // Allocate color-conversion buffers as cached to improve software-reading
     // performance of YUV (thumbnails). NOTE: These buffers will need an explicit
     // cache invalidation.
-    bool status = omx->alloc_map_ion_memory(
+    bool status = omx->alloc_map_dmabuf_memory(
             buffer_size_req,
-            &op_buf_ion_info[i],
-            ION_FLAG_CACHED);
-    pmem_fd[i] = op_buf_ion_info[i].data_fd;
+            &op_buf_dma_info[i],
+            VIDC_DMA_FLAG_CACHED);
+    pmem_fd[i] = op_buf_dma_info[i].data_fd;
     if (status == false) {
-        DEBUG_PRINT_ERROR("alloc_map_ion failed in color_convert");
+        DEBUG_PRINT_ERROR("alloc_map_dmabuf_memory failed in color_convert");
         return OMX_ErrorInsufficientResources;
     }
-    pmem_baseaddress[i] = (unsigned char *)omx->ion_map(pmem_fd[i],buffer_size_req);
+    pmem_baseaddress[i] = (unsigned char *)omx->dmabuf_map(pmem_fd[i],buffer_size_req);
 
     if (pmem_baseaddress[i] == MAP_FAILED) {
         DEBUG_PRINT_ERROR("MMAP failed for Size %d",buffer_size_req);
         close(pmem_fd[i]);
-        omx->free_ion_memory(&op_buf_ion_info[i]);
+        omx->free_dmabuf_memory(&op_buf_dma_info[i]);
         return OMX_ErrorInsufficientResources;
     }
 #endif
@@ -13303,7 +13276,7 @@ void omx_vdec::buf_ref_add(int nPortIndex)
 
                 if (!secure_mode) {
                     drv_ctx.ptr_outputbuffer[nPortIndex].bufferaddr =
-                            (OMX_U8*)ion_map(drv_ctx.ptr_outputbuffer[nPortIndex].pmem_fd,
+                            (OMX_U8*)dmabuf_map(drv_ctx.ptr_outputbuffer[nPortIndex].pmem_fd,
                                              drv_ctx.ptr_outputbuffer[nPortIndex].buffer_len);
                     //mmap returns (void *)-1 on failure and sets error code in errno.
                     if (drv_ctx.ptr_outputbuffer[nPortIndex].bufferaddr == MAP_FAILED) {
@@ -13673,112 +13646,6 @@ OMX_ERRORTYPE omx_vdec::describeColorFormat(OMX_PTR pParam) {
     return OMX_ErrorNone;
 #endif //FLEXYUV_SUPPORTED
 }
-
-void omx_vdec::prefetchNewBuffers(bool reconfig) {
-    size_t prefetch_size;
-    int rc = 0;
-
-    if (reconfig) {
-        m_pf_info.pf_skip_count = 0;
-        return;
-    }
-
-    if (drv_ctx.video_resolution.frame_width * drv_ctx.video_resolution.frame_height >= m_pf_info.res_limit)
-        m_pf_info.no_more_pf = true;
-
-    if (m_pf_info.pf_size >= m_pf_info.size_limit || m_pf_info.no_more_pf)
-        return;
-
-    m_pf_info.pf_skip_count++;
-
-    if (m_pf_info.pf_skip_count < drv_ctx.op_buf.actualcount)
-        return;
-
-    int ion_fd = open(MEM_DEVICE, O_RDONLY);
-    if (ion_fd < 0) {
-        DEBUG_PRINT_ERROR("Ion fd open failed : %d\n", ion_fd);
-        return;
-    }
-
-    struct ion_custom_data *custom_data = (struct ion_custom_data*) malloc(sizeof(*custom_data));
-    struct ion_prefetch_data *prefetch_data = (struct ion_prefetch_data*) malloc(sizeof(*prefetch_data));
-    struct ion_prefetch_regions *regions = (struct ion_prefetch_regions*) malloc(sizeof(*regions));
-
-    if (custom_data == NULL || prefetch_data == NULL || regions == NULL) {
-        DEBUG_PRINT_ERROR("prefetch data allocation failed");
-        goto prefetch_exit;
-    }
-
-    prefetch_size = 4096 * 16 * 2; //assuming page order 4 blocks to be easily available for allocation
-    regions[0].nr_sizes = 1;
-    regions[0].sizes = (__u64)&prefetch_size;
-    regions[0].vmid = ION_FLAG_CP_PIXEL;
-    prefetch_data->nr_regions = 1;
-    prefetch_data->regions = (__u64)regions;
-    prefetch_data->heap_id = ION_HEAP(ION_SECURE_HEAP_ID);
-
-    custom_data->cmd = ION_IOC_PREFETCH;
-    custom_data->arg = (unsigned long )prefetch_data;
-    rc = ioctl(ion_fd, ION_IOC_CUSTOM, custom_data);
-    if (rc) {
-        DEBUG_PRINT_ERROR("Custom prefetch ioctl failed rc : %d, errno : %d\n", rc, errno);
-    } else {
-        m_pf_info.pf_size += prefetch_size;
-        DEBUG_PRINT_LOW("prefetch_size : %zu total prefetched size %zu\n", prefetch_size, m_pf_info.pf_size);
-    }
-
-prefetch_exit:
-    close(ion_fd);
-    free(regions);
-    free(prefetch_data);
-    free(custom_data);
-}
-
-void omx_vdec::drainPrefetchedBuffers() {
-    int rc = 0;
-
-    int ion_fd = open(MEM_DEVICE, O_RDONLY);
-    if (ion_fd < 0) {
-        DEBUG_PRINT_ERROR("Ion fd open failed : %d\n", ion_fd);
-        return;
-    }
-
-    struct ion_custom_data *custom_data = (struct ion_custom_data*) malloc(sizeof(*custom_data));
-    struct ion_prefetch_data *prefetch_data = (struct ion_prefetch_data*) malloc(sizeof(*prefetch_data));
-    struct ion_prefetch_regions *regions = (struct ion_prefetch_regions*) malloc(sizeof(*regions));
-
-    if (custom_data == NULL || prefetch_data == NULL || regions == NULL) {
-        DEBUG_PRINT_ERROR("drain data allocation failed");
-        goto drain_exit;
-    }
-    DEBUG_PRINT_LOW("drain size : %zu\n",  m_pf_info.pf_size);
-    regions[0].nr_sizes = 1;
-    regions[0].sizes = (__u64)&(m_pf_info.pf_size);
-    regions[0].vmid = ION_FLAG_CP_PIXEL;
-
-    prefetch_data->nr_regions = 1;
-    prefetch_data->regions = (__u64)regions;
-    prefetch_data->heap_id = ION_HEAP(ION_SECURE_HEAP_ID);
-
-    custom_data->cmd = ION_IOC_DRAIN;
-    custom_data->arg = (unsigned long )prefetch_data;
-
-    rc = ioctl(ion_fd, ION_IOC_CUSTOM, custom_data);
-    if (rc) {
-        DEBUG_PRINT_ERROR("Custom drain ioctl failed rc : %d, errno : %d\n", rc, errno);
-    } else {
-        m_pf_info.pf_size = 0;
-        m_pf_info.pf_skip_count = 0;
-        m_pf_info.no_more_pf = false;
-    }
-
-drain_exit:
-    close(ion_fd);
-    free(regions);
-    free(prefetch_data);
-    free(custom_data);
-}
-
 
 // No code beyond this !
 

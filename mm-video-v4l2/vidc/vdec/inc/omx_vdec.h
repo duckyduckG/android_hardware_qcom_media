@@ -56,8 +56,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <media/msm_media_info.h>
 #include <unordered_map>
 
-#include <linux/msm_ion.h>
-#include <ion/ion.h>
+#include "vidc_dma_heap.h"
 #include <linux/dma-buf.h>
 
 static ptrdiff_t x;
@@ -72,8 +71,8 @@ static ptrdiff_t x;
 #define LOG_TAG "OMX-VDEC"
 #endif
 
-#ifdef USE_ION
-#include <linux/msm_ion.h>
+#ifdef USE_DMABUF_HEAP
+#include "vidc_dma_heap.h"
 //#include <binder/MemoryHeapIon.h>
 //#else
 #endif
@@ -714,15 +713,15 @@ struct vdec_meta_buffers {
     int offset;
 };
 
-#ifdef USE_ION
-struct vdec_ion {
+#ifdef USE_DMABUF_HEAP
+struct vdec_dmabuf {
     int dev_fd;
     int data_fd;
-    struct ion_allocation_data ion_alloc_data;
+    struct vidc_dma_alloc_info dma_alloc_data;
 };
 #endif
 
-struct vdec_ion_map_info {
+struct vdec_dmabuf_map_info {
     bool free_buffer;
     unsigned char *base_address;
     int map_size;
@@ -735,8 +734,8 @@ struct extradata_buffer_info {
     char* uaddr;
     int count;
     int size;
-#ifdef USE_ION
-    struct vdec_ion ion;
+#ifdef USE_DMABUF_HEAP
+    struct vdec_dmabuf dma;
 #endif
 };
 #endif
@@ -758,14 +757,14 @@ struct video_driver_context {
     struct vdec_bufferpayload *ptr_inputbuffer;
     struct vdec_bufferpayload *ptr_outputbuffer;
     struct vdec_output_frameinfo *ptr_respbuffer;
-#ifdef USE_ION
-    struct vdec_ion *ip_buf_ion_info;
-    struct vdec_ion *op_buf_ion_info;
-    struct vdec_ion h264_mv;
-    struct vdec_ion meta_buffer;
-    struct vdec_ion meta_buffer_iommu;
+#ifdef USE_DMABUF_HEAP
+    struct vdec_dmabuf *ip_buf_dma_info;
+    struct vdec_dmabuf *op_buf_dma_info;
+    struct vdec_dmabuf h264_mv;
+    struct vdec_dmabuf meta_buffer;
+    struct vdec_dmabuf meta_buffer_iommu;
 #endif
-    struct vdec_ion_map_info *op_buf_map_info;
+    struct vdec_dmabuf_map_info *op_buf_map_info;
     struct vdec_framerate frame_rate;
     unsigned extradata;
     bool timestamp_adjust;
@@ -819,14 +818,6 @@ struct extradata_info {
     OMX_CONFIG_RECTTYPE output_crop_rect;
     OMX_U32 output_width;
     OMX_U32 output_height;
-};
-
-struct prefetch_info {
-    size_t pf_size;
-    OMX_U32 pf_skip_count;
-    OMX_U32 size_limit;
-    OMX_U32 res_limit;
-    bool no_more_pf;
 };
 
 typedef std::unordered_map <enum ColorAspects::Primaries, ColorPrimaries> PrimariesMap;
@@ -961,8 +952,8 @@ class omx_vdec: public qc_omx_component
         void complete_pending_buffer_done_cbs();
         struct video_driver_context drv_ctx;
         int m_poll_efd;
-        char *ion_map(int fd, int len);
-        OMX_ERRORTYPE ion_unmap(int fd, void *bufaddr, int len);
+        char *dmabuf_map(int fd, int len);
+        OMX_ERRORTYPE dmabuf_unmap(int fd, void *bufaddr, int len);
 #ifdef _MSM8974_
         OMX_ERRORTYPE allocate_extradata();
         void free_extradata();
@@ -980,7 +971,6 @@ class omx_vdec: public qc_omx_component
         OMX_ERRORTYPE decide_dpb_buffer_mode(bool split_opb_dpb_with_same_color_fmt);
         void request_perf_level(enum vidc_perf_level perf_level);
         int dpb_bit_depth;
-        struct prefetch_info m_pf_info;
         bool async_thread_force_stop;
         volatile bool message_thread_stop;
         struct extradata_info m_extradata_info;
@@ -1273,9 +1263,9 @@ class omx_vdec: public qc_omx_component
 
         bool align_pmem_buffers(int pmem_fd, OMX_U32 buffer_size,
                 OMX_U32 alignment);
-#ifdef USE_ION
-        bool alloc_map_ion_memory(OMX_U32 buffer_size, vdec_ion *ion_info, int flag);
-        void free_ion_memory(struct vdec_ion *buf_ion_info);
+#ifdef USE_DMABUF_HEAP
+        bool alloc_map_dmabuf_memory(OMX_U32 buffer_size, vdec_dmabuf *dma_info, int flag);
+        void free_dmabuf_memory(struct vdec_dmabuf *buf_dma_info);
         void do_cache_operations(int fd);
 #endif
 
@@ -1612,8 +1602,8 @@ class omx_vdec: public qc_omx_component
                 OMX_QCOM_PLATFORM_PRIVATE_ENTRY     m_platform_entry_client[MAX_COUNT];
                 OMX_QCOM_PLATFORM_PRIVATE_PMEM_INFO m_pmem_info_client[MAX_COUNT];
                 OMX_BUFFERHEADERTYPE  m_out_mem_ptr_client[MAX_COUNT];
-#ifdef USE_ION
-                struct vdec_ion op_buf_ion_info[MAX_COUNT];
+#ifdef USE_DMABUF_HEAP
+                struct vdec_dmabuf op_buf_dma_info[MAX_COUNT];
 #endif
                 unsigned char *pmem_baseaddress[MAX_COUNT];
                 int pmem_fd[MAX_COUNT];
@@ -1727,8 +1717,6 @@ class omx_vdec: public qc_omx_component
         }
 
         static OMX_ERRORTYPE describeColorFormat(OMX_PTR params);
-        void prefetchNewBuffers(bool in_reconfig);
-        void drainPrefetchedBuffers();
 
 
         client_extradata_info m_client_out_extradata_info;

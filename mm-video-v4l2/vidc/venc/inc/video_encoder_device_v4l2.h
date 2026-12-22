@@ -284,8 +284,8 @@ struct extradata_buffer_info {
     int size;
     OMX_BOOL allocated;
     enum v4l2_ports port_index;
-#ifdef USE_ION
-    struct venc_ion ion;
+#ifdef USE_DMABUF_HEAP
+    struct venc_dmabuf dma;
 #endif
     bool vqzip_sei_found;
 };
@@ -463,10 +463,10 @@ class venc_dev
             int size;
             int alignment;
             int offset;
-#ifdef USE_ION
-            int ion_device_fd;
-            struct ion_allocation_data alloc_data;
-            int ion_alloc_fd;
+#ifdef USE_DMABUF_HEAP
+            int dma_dev_fd;
+            struct vidc_dma_alloc_info alloc_data;
+            int dma_alloc_fd;
 #endif
         };
 

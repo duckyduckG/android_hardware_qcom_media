@@ -24,7 +24,7 @@ cc_library_shared {
         "-DMAX_RES_1080P",
         "-DMAX_RES_1080P_EBI",
         "-DPROCESS_EXTRADATA_IN_OUTPUT_PORT",
-        "-DUSE_ION",
+        "-DUSE_DMABUF_HEAP",
     ] + select(soong_config_variable("ANDROID", "target_board_platform"), {
         "msm8998": [
             "-D_UBWC_",
@@ -36,11 +36,6 @@ cc_library_shared {
         ],
         default: [],
     }),
-
-    include_dirs: [
-        "system/memory/libion/include",
-        "system/memory/libion/kernel-headers",
-    ],
 
     header_libs: [
         "display_headers",
@@ -56,7 +51,6 @@ cc_library_shared {
 
     shared_libs: [
         "libcutils",
-        "libion",
         "liblog",
         "libqdMetaData",
         "libqdutils",

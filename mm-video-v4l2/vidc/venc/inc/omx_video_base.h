@@ -68,7 +68,7 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "vidc_debug.h"
 #include <vector>
 #include "vidc_vendor_extensions.h"
-#include <ion/ion.h>
+#include "vidc_dma_heap.h"
 #include <linux/dma-buf.h>
 #ifdef _ANDROID_
 using namespace android;
@@ -76,17 +76,8 @@ using namespace android;
 
 #endif // _ANDROID_
 
-#ifdef USE_ION
-static const char* MEM_DEVICE = "/dev/ion";
-#if defined(MAX_RES_720P) && !defined(_MSM8974_)
-#define MEM_HEAP_ID ION_CAMERA_HEAP_ID
-#else
-#ifdef _MSM8974_
-#define MEM_HEAP_ID ION_IOMMU_HEAP_ID
-#else
-#define MEM_HEAP_ID ION_CP_MM_HEAP_ID
-#endif
-#endif
+#ifdef USE_DMABUF_HEAP
+static const char* MEM_DEVICE = VIDC_DMA_HEAP_SYSTEM_DEV;
 #elif MAX_RES_720P
 static const char* MEM_DEVICE = "/dev/pmem_adsp";
 #elif MAX_RES_1080P_EBI
@@ -738,9 +729,9 @@ class omx_video: public qc_omx_component
         //int *output_pmem_fd;
         struct pmem *m_pInput_pmem;
         struct pmem *m_pOutput_pmem;
-#ifdef USE_ION
-        struct venc_ion *m_pInput_ion;
-        struct venc_ion *m_pOutput_ion;
+#ifdef USE_DMABUF_HEAP
+        struct venc_dmabuf *m_pInput_dma;
+        struct venc_dmabuf *m_pOutput_dma;
 #endif
 
 
@@ -958,14 +949,14 @@ class omx_video: public qc_omx_component
         //  extensions once added !)
         const VendorExtensionStore mVendorExtensionStore;
 
-        char *ion_map(int fd, int len);
-        OMX_ERRORTYPE ion_unmap(int fd, void *bufaddr, int len);
+        char *dmabuf_map(int fd, int len);
+        OMX_ERRORTYPE dmabuf_unmap(int fd, void *bufaddr, int len);
 
-#ifdef USE_ION
-        bool alloc_map_ion_memory(int size,
-                                 venc_ion *ion_info,
+#ifdef USE_DMABUF_HEAP
+        bool alloc_map_dmabuf_memory(int size,
+                                 venc_dmabuf *dma_info,
                                  int flag);
-        void free_ion_memory(struct venc_ion *buf_ion_info);
+        void free_dmabuf_memory(struct venc_dmabuf *buf_dma_info);
 #endif
 
         //*************************************************************

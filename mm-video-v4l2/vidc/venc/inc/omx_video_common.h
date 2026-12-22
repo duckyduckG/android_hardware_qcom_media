@@ -34,9 +34,8 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include<stdlib.h>
 #include <stdio.h>
-#ifdef USE_ION
-#include <linux/msm_ion.h>
-#include <ion/ion.h>
+#ifdef USE_DMABUF_HEAP
+#include "vidc_dma_heap.h"
 #include <linux/dma-buf.h>
 #endif
 
@@ -101,11 +100,11 @@ struct venc_debug_cap {
     FILE *outfile;
     FILE *extradatafile;
 };
-#ifdef USE_ION
-struct venc_ion {
+#ifdef USE_DMABUF_HEAP
+struct venc_dmabuf {
     int dev_fd;
     int data_fd;
-    struct ion_allocation_data alloc_data;
+    struct vidc_dma_alloc_info alloc_data;
 };
 
 #endif

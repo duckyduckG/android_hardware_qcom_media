@@ -32,9 +32,8 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <fcntl.h>
-#ifdef USE_ION
-#include <linux/msm_ion.h>
-#include <ion/ion.h>
+#ifdef USE_DMABUF_HEAP
+#include "vidc_dma_heap.h"
 #include <linux/dma-buf.h>
 #endif
 #include "video_encoder_device_v4l2.h"
@@ -173,8 +172,8 @@ static void init_extradata_info(struct extradata_buffer_info *info) {
     if (!info)
         return;
     memset(info, 0, sizeof(*info));
-    info->ion.dev_fd = -1;
-    info->ion.data_fd = -1;
+    info->dma.dev_fd = -1;
+    info->dma.data_fd = -1;
 }
 
 //constructor
@@ -254,12 +253,22 @@ venc_dev::venc_dev(class omx_venc *venc_class)
     m_debug.extradata_log = atoi(property_value);
 
 #ifdef _UBWC_
+    is_gralloc_source_ubwc = 1;
     property_get("debug.gralloc.gfx_ubwc_disable", property_value, "0");
-    if(!(strncmp(property_value, "1", PROPERTY_VALUE_MAX)) ||
-        !(strncmp(property_value, "true", PROPERTY_VALUE_MAX))) {
+    if (!strncmp(property_value, "1", PROPERTY_VALUE_MAX) ||
+        !strncmp(property_value, "true", PROPERTY_VALUE_MAX))
         is_gralloc_source_ubwc = 0;
-    } else {
-        is_gralloc_source_ubwc = 1;
+    if (is_gralloc_source_ubwc) {
+        property_get("vendor.video.disable.ubwc", property_value, "0");
+        if (!strncmp(property_value, "1", PROPERTY_VALUE_MAX) ||
+            !strncmp(property_value, "true", PROPERTY_VALUE_MAX))
+            is_gralloc_source_ubwc = 0;
+    }
+    if (is_gralloc_source_ubwc) {
+        property_get("vendor.gralloc.disable_ubwc", property_value, "0");
+        if (!strncmp(property_value, "1", PROPERTY_VALUE_MAX) ||
+            !strncmp(property_value, "true", PROPERTY_VALUE_MAX))
+            is_gralloc_source_ubwc = 0;
     }
 #else
     is_gralloc_source_ubwc = 0;
@@ -1055,17 +1064,17 @@ OMX_ERRORTYPE venc_dev::allocate_extradata(struct extradata_buffer_info *extrada
         return OMX_ErrorNone;
     }
 
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
 
     if (extradata_info->buffer_size) {
-        venc_handle->ion_unmap(extradata_info->ion.data_fd,(void *)extradata_info->uaddr, extradata_info->size);
-        venc_handle->free_ion_memory(&extradata_info->ion);
+        venc_handle->dmabuf_unmap(extradata_info->dma.data_fd,(void *)extradata_info->uaddr, extradata_info->size);
+        venc_handle->free_dmabuf_memory(&extradata_info->dma);
 
         extradata_info->size = (extradata_info->size + 4095) & (~4095);
 
-        bool status = venc_handle->alloc_map_ion_memory(
+        bool status = venc_handle->alloc_map_dmabuf_memory(
                 extradata_info->size,
-                &extradata_info->ion, flags);
+                &extradata_info->dma, flags);
 
 
         if (status == false) {
@@ -1076,11 +1085,11 @@ OMX_ERRORTYPE venc_dev::allocate_extradata(struct extradata_buffer_info *extrada
         extradata_info->uaddr = (char *)mmap(NULL,
                 extradata_info->size,
                 PROT_READ|PROT_WRITE, MAP_SHARED,
-                extradata_info->ion.data_fd , 0);
+                extradata_info->dma.data_fd , 0);
 
         if (extradata_info->uaddr == MAP_FAILED) {
             DEBUG_PRINT_ERROR("Failed to map extradata memory\n");
-            venc_handle->free_ion_memory(&extradata_info->ion);
+            venc_handle->free_dmabuf_memory(&extradata_info->dma);
             return OMX_ErrorInsufficientResources;
         }
     }
@@ -1092,24 +1101,24 @@ OMX_ERRORTYPE venc_dev::allocate_extradata(struct extradata_buffer_info *extrada
 
 void venc_dev::free_extradata(struct extradata_buffer_info *extradata_info)
 {
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
 
     if (extradata_info == NULL) {
         return;
     }
 
     if (extradata_info->uaddr) {
-        venc_handle->ion_unmap(extradata_info->ion.data_fd,(void *)extradata_info->uaddr, extradata_info->size);
+        venc_handle->dmabuf_unmap(extradata_info->dma.data_fd,(void *)extradata_info->uaddr, extradata_info->size);
         extradata_info->uaddr = NULL;
-        venc_handle->free_ion_memory(&extradata_info->ion);
+        venc_handle->free_dmabuf_memory(&extradata_info->dma);
     }
 
-    if (extradata_info->ion.dev_fd > -1)
-        close(extradata_info->ion.dev_fd);
+    if (extradata_info->dma.dev_fd > -1)
+        close(extradata_info->dma.dev_fd);
 
     init_extradata_info(extradata_info);
 
-#endif // USE_ION
+#endif // USE_DMABUF_HEAP
 }
 
 void venc_dev::free_extradata_all()
@@ -1856,7 +1865,7 @@ bool venc_dev::venc_get_buf_req(OMX_U32 *min_buff_count,
 
         *min_buff_count = m_sInput_buff_property.mincount;
         *actual_buff_count = m_sInput_buff_property.actualcount;
-#ifdef USE_ION
+#ifdef USE_DMABUF_HEAP
         // For ION memory allocations of the allocated buffer size
         // must be 4k aligned, hence aligning the input buffer
         // size to 4k.
@@ -2795,7 +2804,7 @@ bool venc_dev::venc_set_param(void *paramData, OMX_INDEXTYPE index)
                 m_roi_enabled = true;
 #ifdef _PQ_
                 m_pq.pConfig.a_qp.roi_enabled = (OMX_U32)true;
-                allocate_extradata(&m_pq.roi_extradata_info, ION_FLAG_CACHED);
+                allocate_extradata(&m_pq.roi_extradata_info, VIDC_DMA_FLAG_CACHED);
                 m_pq.configure(m_sVenc_cfg.input_width, m_sVenc_cfg.input_height);
 #endif // _PQ_
                 break;
@@ -3762,16 +3771,6 @@ unsigned venc_dev::venc_flush( unsigned port)
     struct v4l2_encoder_cmd enc;
     DEBUG_PRINT_LOW("in %s", __func__);
 
-    unsigned int cookie = 0;
-    for (unsigned int i = 0; i < (sizeof(fd_list)/sizeof(fd_list[0])); i++) {
-        cookie = fd_list[i];
-        /*if (cookie != 0) { // TODO -Vas 
-            if (!ioctl(input_extradata_info.ion.dev_fd, ION_IOC_FREE, &cookie)) {
-                DEBUG_PRINT_HIGH("Freed handle = %u", cookie);
-            }
-            fd_list[i] = 0;
-        }*/
-    }
     enc.cmd = V4L2_QCOM_CMD_FLUSH;
     enc.flags = V4L2_QCOM_CMD_FLUSH_OUTPUT | V4L2_QCOM_CMD_FLUSH_CAPTURE;
 
@@ -3804,7 +3803,7 @@ bool venc_dev::venc_use_buf(void *buf_addr, unsigned port,unsigned index)
         extra_idx = EXTRADATA_IDX(num_input_planes);
 
         if ((num_input_planes > 1) && (extra_idx)) {
-            rc = allocate_extradata(&input_extradata_info, ION_FLAG_CACHED);
+            rc = allocate_extradata(&input_extradata_info, VIDC_DMA_FLAG_CACHED);
 
             if (rc)
                 DEBUG_PRINT_ERROR("Failed to allocate extradata: %d\n", rc);
@@ -3828,8 +3827,8 @@ bool venc_dev::venc_use_buf(void *buf_addr, unsigned port,unsigned index)
 
             plane[extra_idx].length = input_extradata_info.buffer_size;
             plane[extra_idx].m.userptr = (unsigned long) (input_extradata_info.uaddr + extradata_index * input_extradata_info.buffer_size);
-#ifdef USE_ION
-            plane[extra_idx].reserved[0] = input_extradata_info.ion.data_fd;
+#ifdef USE_DMABUF_HEAP
+            plane[extra_idx].reserved[0] = input_extradata_info.dma.data_fd;
 #endif
             plane[extra_idx].reserved[1] = input_extradata_info.buffer_size * extradata_index;
             plane[extra_idx].data_offset = 0;
@@ -3849,7 +3848,7 @@ bool venc_dev::venc_use_buf(void *buf_addr, unsigned port,unsigned index)
         extra_idx = EXTRADATA_IDX(num_output_planes);
 
         if ((num_output_planes > 1) && (extra_idx)) {
-            rc = allocate_extradata(&output_extradata_info, ION_FLAG_CACHED);
+            rc = allocate_extradata(&output_extradata_info, VIDC_DMA_FLAG_CACHED);
 
             if (rc)
                 DEBUG_PRINT_ERROR("Failed to allocate extradata: %d", rc);
@@ -3869,8 +3868,8 @@ bool venc_dev::venc_use_buf(void *buf_addr, unsigned port,unsigned index)
         if (extra_idx && (extra_idx < VIDEO_MAX_PLANES)) {
             plane[extra_idx].length = output_extradata_info.buffer_size;
             plane[extra_idx].m.userptr = (unsigned long) (output_extradata_info.uaddr + index * output_extradata_info.buffer_size);
-#ifdef USE_ION
-            plane[extra_idx].reserved[0] = output_extradata_info.ion.data_fd;
+#ifdef USE_DMABUF_HEAP
+            plane[extra_idx].reserved[0] = output_extradata_info.dma.data_fd;
 #endif
             plane[extra_idx].reserved[1] = output_extradata_info.buffer_size * index;
             plane[extra_idx].data_offset = 0;
@@ -4327,8 +4326,8 @@ bool venc_dev::venc_empty_buf(void *buffer, void *pmem_data_buf, unsigned index,
         plane[extra_idx].bytesused = 0;
         plane[extra_idx].length = input_extradata_info.buffer_size;
         plane[extra_idx].m.userptr = (unsigned long) (input_extradata_info.uaddr + extradata_index * input_extradata_info.buffer_size);
-#ifdef USE_ION
-        plane[extra_idx].reserved[0] = input_extradata_info.ion.data_fd;
+#ifdef USE_DMABUF_HEAP
+        plane[extra_idx].reserved[0] = input_extradata_info.dma.data_fd;
 #endif
         plane[extra_idx].reserved[1] = input_extradata_info.buffer_size * extradata_index;
         plane[extra_idx].reserved[2] = input_extradata_info.size;
@@ -4507,7 +4506,7 @@ bool venc_dev::venc_empty_batch(OMX_BUFFERHEADERTYPE *bufhdr, unsigned index)
                 plane[extra_idx].bytesused = 0;
                 plane[extra_idx].length = input_extradata_info.buffer_size;
                 plane[extra_idx].m.userptr = (unsigned long) (input_extradata_info.uaddr + extradata_index * input_extradata_info.buffer_size);
-                plane[extra_idx].reserved[0] = input_extradata_info.ion.data_fd;
+                plane[extra_idx].reserved[0] = input_extradata_info.dma.data_fd;
                 plane[extra_idx].reserved[1] = input_extradata_info.buffer_size * extradata_index;
                 plane[extra_idx].reserved[2] = input_extradata_info.size;
                 plane[extra_idx].data_offset = 0;
@@ -4648,8 +4647,8 @@ bool venc_dev::venc_fill_buf(void *buffer, void *pmem_data_buf,unsigned index,un
         plane[extra_idx].bytesused = 0;
         plane[extra_idx].length = output_extradata_info.buffer_size;
         plane[extra_idx].m.userptr = (unsigned long) (output_extradata_info.uaddr + index * output_extradata_info.buffer_size);
-#ifdef USE_ION
-        plane[extra_idx].reserved[0] = output_extradata_info.ion.data_fd;
+#ifdef USE_DMABUF_HEAP
+        plane[extra_idx].reserved[0] = output_extradata_info.dma.data_fd;
 #endif
         plane[extra_idx].reserved[1] = output_extradata_info.buffer_size * index;
         plane[extra_idx].data_offset = 0;
@@ -8570,7 +8569,7 @@ int venc_dev::venc_dev_pq::fill_pq_stats(struct v4l2_buffer buf,
     DEBUG_PRINT_HIGH("Final Output fd = %d, data_offset = %d", output.fd, output.data_offset);
 
     if (pConfig.a_qp.roi_enabled) {
-        roi_input.fd =  roi_extradata_info.ion.fd_ion_data.fd;
+        roi_input.fd =  roi_extradata_info.dma.data_fd;
         roi_input.data_offset =  0;
         roi_input.alloc_len = roi_extradata_info.size;
         roi_input.filled_len = 0;
